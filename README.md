@@ -195,6 +195,101 @@ fi
 > * If the VS Code WSL log reports a different server path, such as `AppData\Local\Temp\vscode-remote-wsl`, mount that folder instead of `%USERPROFILE%\vscode-remote-wsl`.
 > * `code .` is wired up automatically when the VS Code install folder is found. If VS Code is in a non-standard path, add its folder to `/etc/fstab` and create the mountpoint manually.
 
+### Phase 1b: ChatGPT/Codex Windows App (Optional)
+
+> [!NOTE]
+> Optional. Only needed if you pair this distro with the ChatGPT/Codex desktop app on Windows (agent environment set to WSL). Skip it if you only use VS Code, or run Codex CLI directly inside WSL.
+
+The Windows app starts its Linux app-server inside the distro with a working directory inside the app package, at `/mnt/c/Program Files/WindowsApps/OpenAI.Codex_<version>_x64__<publisher>/app`. With automount disabled, that path does not exist — VS Code still works from its two mounts above, but the Codex app cannot connect to this distro. Mount that package folder, read-only, the same way Phase 1 mounts the VS Code install folder. The rest of `C:` (`/mnt/c`) and every other drive stays hidden.
+
+Setup needs one more folder. Before first launch, the app downloads the Linux CLI archive to `%USERPROFILE%\.codex\cache\wsl-cli\public\<hash>.tar.gz` on Windows, extracts it to `extract-<random>\bin\codex` there, then inside the distro resolves that Windows path with `wslpath` and copies the binary into `~/.local/share/codex/desktop-cli/public/runtime-<hash>/codex`. With automount disabled, `wslpath` fails for the unmounted `/mnt/c/Users/<WindowsUser>/.codex/cache/wsl-cli/...` path (the app log shows `cp: cannot stat '': No such file or directory`, and the app reports `Could not download or install Codex in WSL`). Mount only that staging cache folder, read-only, at the same `/mnt/c/...` path — not the whole Windows `.codex`, so Windows auth and config under `%USERPROFILE%\.codex` stay hidden.
+
+Current Codex builds provision the Linux runtime inside the distro (`~/.local/share/codex/desktop-cli/public/runtime-<hash>/codex`) and keep WSL session state in `~/.codex`, so the Windows `%USERPROFILE%\.codex` root and `%LOCALAPPDATA%\Temp` do not need mounts (only the `cache\wsl-cli` staging subfolder above, for the setup copy). Keep repositories under `~/...` on the Linux filesystem, as the upstream docs recommend, not under `/mnt/c/...`.
+
+> [!CAUTION]
+> Do not mount the parent `C:/Program Files/WindowsApps` itself (for example to survive app updates automatically). For a standard Windows user that root folder is execute-only through `drvfs` (`d--x--x--x`; even listing it with automount on gives `Permission denied`), so mounting it fails with `cannot mount C:/Program Files/WindowsApps read-only` — also with `access=any`. The package folders inside it are readable (`dr-xr-xr-x`), which is why the mount below targets the package folder. Handle app updates with the refresh helper instead (see below).
+
+First get the package folder name from PowerShell on Windows (install the Codex app first):
+
+```powershell
+(Get-AppxPackage OpenAI.Codex).InstallLocation
+# Example: C:\Program Files\WindowsApps\OpenAI.Codex_26.1209.5187.0_x64__2p2nqsd0c76g0
+```
+
+Create a small refresh helper in Debian, then run it once with that folder name. The helper detects the Windows username from the existing VS Code `/etc/fstab` entries, replaces any previous Codex mount lines (package and staging cache), creates both mountpoints, unmounts/removes the old version mountpoint if any, reloads systemd, and mounts both folders:
+
+```bash
+cat > ~/refresh-codex-mount.sh <<'EOS'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$#" -ne 1 ]; then
+  echo "usage: refresh-codex-mount.sh <package folder name>" >&2
+  exit 1
+fi
+PKG="$1"
+case "$PKG" in
+  OpenAI.Codex_*) ;;
+  *) echo "error: folder name must start with OpenAI.Codex_" >&2; exit 1 ;;
+esac
+
+# Windows username from the existing VS Code fstab entries (e.g. ROG).
+WINUSER="$(grep -o 'Users/[^/]*' /etc/fstab | head -n 1 | cut -d/ -f2)"
+if [ -z "$WINUSER" ]; then
+  echo "error: could not detect Windows username from /etc/fstab; run Phase 1 first" >&2
+  exit 1
+fi
+
+# Remember old package mountpoints so they can be unmounted/removed below.
+OLD_PKGS="$(grep -o 'OpenAI\.Codex_[^ ]*' /etc/fstab | sort -u || true)"
+
+# Replace any previous Codex mount lines, then add this version and the
+# wsl-cli staging cache used by Codex setup (it resolves the extracted
+# binary under /mnt/c/Users/<WINUSER>/.codex/cache/wsl-cli/... with wslpath
+# and copies it into ~/.local/share/codex/desktop-cli/...).
+sudo sed -i -e '/WindowsApps/d' -e '/\.codex\/cache\/wsl-cli/d' /etc/fstab
+printf '%s  %s  drvfs defaults,ro 0 0\n' \
+  "C:/Users/$WINUSER/.codex/cache/wsl-cli" \
+  "/mnt/c/Users/$WINUSER/.codex/cache/wsl-cli" |
+  sudo tee -a /etc/fstab >/dev/null
+printf '%s  %s  drvfs defaults,ro 0 0\n' \
+  "C:/Program\\040Files/WindowsApps/$PKG" \
+  "/mnt/c/Program\\040Files/WindowsApps/$PKG" |
+  sudo tee -a /etc/fstab >/dev/null
+sudo mkdir -p "/mnt/c/Program Files/WindowsApps/$PKG" "/mnt/c/Users/$WINUSER/.codex/cache/wsl-cli"
+
+for old in $OLD_PKGS; do
+  if [ "$old" != "$PKG" ]; then
+    sudo umount "/mnt/c/Program Files/WindowsApps/$old" 2>/dev/null || true
+    sudo rmdir "/mnt/c/Program Files/WindowsApps/$old" 2>/dev/null || true
+  fi
+done
+
+sudo systemctl daemon-reload
+sudo mount -a
+findmnt "/mnt/c/Program Files/WindowsApps/$PKG"
+findmnt "/mnt/c/Users/$WINUSER/.codex/cache/wsl-cli"
+EOS
+chmod +x ~/refresh-codex-mount.sh
+
+# Initial run: replace with your folder name from the PowerShell step above.
+~/refresh-codex-mount.sh OpenAI.Codex_26.1209.5187.0_x64__2p2nqsd0c76g0
+```
+
+Pair/select this distro in the Codex app (agent environment: WSL). To confirm where the app-server is actually running, run this in Debian after pairing:
+
+```bash
+APP_PID="$(pgrep -f app-server | head -n 1)"
+readlink "/proc/$APP_PID/cwd"
+readlink "/proc/$APP_PID/exe"
+```
+
+Expected: the working directory is under `/mnt/c/Program Files/WindowsApps/OpenAI.Codex_*/app` and the executable is under `~/.local/share/codex/desktop-cli/...`. If `pgrep` prints nothing, the app-server never started — recheck the two `findmnt` outputs from the helper above.
+
+> [!IMPORTANT]
+> * App updates change the package folder name, because the version is embedded in it, and the old mount then no longer matches the app-server working directory. After a Codex app update, get the new folder name with `(Get-AppxPackage OpenAI.Codex).InstallLocation` in PowerShell and run `~/refresh-codex-mount.sh <new folder name>` in Debian — that single command updates both `/etc/fstab` lines (the staging cache path is stable across updates), the mountpoints, and the mounts. Until then the Codex app cannot connect to this distro (VS Code and the distro itself are unaffected), and no data is lost.
+> * Older Codex builds (for example 26.601 and 26.917) ran the Linux binary from `/mnt/c/Users/<WindowsUser>/.codex/bin/wsl/<hash>/codex` and used a Windows-backed `CODEX_HOME`. If `readlink` of the executable points there on your build, mount `%USERPROFILE%\.codex` the same way in addition. Prefer the current Linux-native setup: a Windows-backed `CODEX_HOME` over `drvfs` causes the sqlite locking and sandbox permission problems reported upstream. Diagnose with the `readlink` commands above instead of guessing.
+
 ---
 
 ## Phase 2: Docker Rootless Installation
@@ -389,7 +484,7 @@ docker run --rm --gpus all nvidia/cuda:13.0.2-base-ubuntu22.04 nvidia-smi
 Install common developer CLIs, prompt styling, package managers, and language runtimes (`uv`, `bun`, `fnm`, `Antigravity CLI`, `OpenCode`, and `oh-my-posh`).
 
 > [!IMPORTANT]
-> Oh My Posh is initialized at the **bottom** of `~/.bashrc` so another prompt framework cannot override it. Put other shell configuration above that line; Phases 6 and 9 reorder automatically.
+> Oh My Posh is initialized at the **bottom** of `~/.bashrc` so another prompt framework cannot override it. Put other shell configuration above that line; Phase 9 reorders it automatically.
 
 ```bash
 # Clipboard utility for pasting images from Windows into agy/opencode
@@ -459,150 +554,6 @@ source ~/.bashrc
 > ```
 >
 > If `oh-my-posh font install` is unavailable, install the font manually from [Nerd Fonts](https://www.nerdfonts.com/font-downloads) and use the exact family name shown in Windows Settings.
-
----
-
-## Phase 6: OpenCode v2 Web UI & Server
-
-OpenCode v2 serves the web UI from its shared background service. This phase sets the server password once and adds an `opencode-server` launcher that starts the service. After the first browser pairing, the browser uses a session cookie; you do not enter the password or pair again on every start.
-
-### 1. Set the server password
-
-Run this once:
-
-```bash
-# Replace with your own password. Quote it if it contains spaces or special characters.
-opencode service set password YourSecurePasswordHere
-```
-
-> [!TIP]
-> The password is passed on the command line, so it can end up in shell history. If that matters, remove that entry afterward (`history -d <number>`), or set `HISTCONTROL=ignorespace` and prefix the command with a space.
-
-The password is stored in `~/.config/opencode/service.json`, which is already private:
-
-```bash
-ls -l ~/.config/opencode/service.json
-```
-
-Expected output:
-
-```text
--rw------- 1 username username ... service.json
-```
-
-> [!NOTE]
-> Changing the service password stops the background service so the new setting can take effect. The next `opencode-server` run starts it again.
-
-### 2. Add the launcher to `~/.bashrc`
-
-Paste this block once. It is safe to re-paste: it removes the previous copy first, writes the functions, and keeps the Oh My Posh `eval` line at the very bottom.
-
-```bash
-# Remove a previous copy (makes re-pasting safe)
-if grep -q '^# >>> opencode helpers >>>$' ~/.bashrc &&
-   grep -q '^# <<< opencode helpers <<<$' ~/.bashrc; then
-  awk '
-    /^# >>> opencode helpers >>>$/ { skip=1; next }
-    /^# <<< opencode helpers <<<$/ { skip=0; drop_blank=1; next }
-    skip { next }
-    drop_blank && /^$/ { drop_blank=0; next }
-    { drop_blank=0; print }
-  ' ~/.bashrc > ~/.bashrc.tmp &&
-    cat ~/.bashrc.tmp > ~/.bashrc &&
-    rm -f ~/.bashrc.tmp
-fi
-
-cat << 'EOF' >> ~/.bashrc
-# >>> opencode helpers >>>
-# Start the shared OpenCode service and print the local web UI URL.
-opencode-server() {
-  opencode service start || return
-
-  local url
-  url="$(opencode service status)" || return
-  url="${url/127.0.0.1/localhost}"
-  url="${url/0.0.0.0/localhost}"
-  printf 'Open %s\n' "$url"
-}
-
-# Print a one-time browser pairing link for the current service URL.
-opencode-pair() {
-  local url
-  url="$(opencode service status)" || return
-  url="${url/127.0.0.1/localhost}"
-  url="${url/0.0.0.0/localhost}"
-  opencode pair --url "$url"
-}
-
-# Stop the shared OpenCode service.
-opencode-server-stop() {
-  opencode service stop
-}
-# <<< opencode helpers <<<
-EOF
-
-# Keep Oh My Posh as the very last line
-if grep -q 'oh-my-posh init bash' ~/.bashrc; then
-  omp_init="$(grep 'oh-my-posh init bash' ~/.bashrc | tail -n 1)"
-  awk -v omp="$omp_init" \
-    'index($0, "oh-my-posh init bash") == 0 { print } END { print ""; print omp }' \
-    ~/.bashrc > ~/.bashrc.tmp &&
-    cat ~/.bashrc.tmp > ~/.bashrc &&
-    rm -f ~/.bashrc.tmp
-fi
-
-source ~/.bashrc
-```
-
-The block ends with `source ~/.bashrc`, so the functions are available immediately. `opencode-server` starts the shared service and prints its current URL. `opencode-pair` prints a one-time login link for that URL. `opencode-server-stop` stops it when you want to free the RAM.
-
-> [!IMPORTANT]
-> Keep the functions above `eval "$(oh-my-posh init bash ...)"` so the prompt still initializes last. The block above enforces this automatically, so you do not need to edit `~/.bashrc` by hand.
-
-### 3. Start the server
-
-```bash
-opencode-server
-```
-
-OpenCode starts the shared service and prints its current URL, for example:
-
-```text
-Open http://localhost:49374
-```
-
-Open that URL in Windows.
-
-On the first visit — or after the 30-day session expires — sign in once:
-
-```bash
-opencode-pair
-```
-
-Open the printed link in the browser. It is one-time and expires in 5 minutes. After that, the browser session lasts 30 days, so normal use is just `opencode-server` and opening the URL.
-
-> [!NOTE]
-> The helpers read the address from `opencode service status` and replace `127.0.0.1` or `0.0.0.0` with `localhost`, because a Windows browser cannot reach the WSL loopback address directly. If you change the service port, the helpers follow it automatically.
-
-### 4. Stop the server
-
-```bash
-opencode-server-stop
-```
-
-This stops the shared service and frees its RAM. The browser session cookie remains, but the web UI will not respond until you run `opencode-server` again. After restarting, just open the URL; you only need `opencode-pair` again if the 30-day session has expired.
-
-Check whether it is running with:
-
-```bash
-opencode service status
-```
-
-> [!NOTE]
-> The shared service does not start on boot. It starts when you run `opencode-server` or when another OpenCode client needs it. If another client starts it automatically, that is normal.
-
-> [!TIP]
-> The service listens on loopback. If you expose it to a network, use an SSH tunnel or a TLS reverse proxy; do not send the password over plain HTTP on an untrusted network.
 
 ---
 
