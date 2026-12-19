@@ -468,7 +468,7 @@ source ~/.bashrc
 
 ## Phase 7: GitHub CLI & Git Configuration
 
-Install the GitHub CLI, authenticate your account, and set global Git identity:
+Install the GitHub CLI, authenticate your account, and set global Git identity. The identity step prompts with your GitHub display name prefilled — press Enter to accept it, or clear it (`Ctrl-U`) and type a different name; nothing is applied until the prompt is answered:
 
 ```bash
 # Debian's gh package is old; use GitHub's official apt repository.
@@ -486,9 +486,40 @@ Install the GitHub CLI, authenticate your account, and set global Git identity:
 # Authenticate with GitHub (follow terminal prompts)
 gh auth login
 
-# Set global Git identity. The noreply address must use your numeric GitHub ID.
-git config --global user.name "Full Name"
-git config --global user.email "$(gh api user --jq '.id')+$(gh api user --jq '.login')@users.noreply.github.com"
+# Set global Git identity via a script file, so the name prompt waits for typed
+# input instead of consuming the next line of a pasted block. The noreply
+# address must use your numeric GitHub ID.
+cat << 'EOF' > setup_git_identity.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+GH_NAME="$(gh api user --jq '(.name | select(length > 0)) // .login')"
+read -r -e -i "$GH_NAME" -p "Git user.name: " GIT_NAME </dev/tty || {
+  echo "No name entered; nothing applied. Rerun ./setup_git_identity.sh to try again." >&2
+  exit 1
+}
+# Bare Enter already keeps the prefill; an empty line here means the user
+# cleared it, so reject instead of falling back to $GH_NAME.
+if [ -z "${GIT_NAME//[[:space:]]/}" ] || [ "$GIT_NAME" = "Full Name" ]; then
+  echo "A real name is required; nothing applied. Rerun ./setup_git_identity.sh and type your name." >&2
+  exit 1
+fi
+
+GH_ID="$(gh api user --jq '.id')"
+GH_LOGIN="$(gh api user --jq '.login')"
+if [ -z "$GH_ID" ] || [ -z "$GH_LOGIN" ]; then
+  echo "Could not determine your GitHub numeric ID/login; nothing applied. Rerun ./setup_git_identity.sh after 'gh auth login'." >&2
+  exit 1
+fi
+
+git config --global user.name "$GIT_NAME"
+git config --global user.email "$GH_ID+$GH_LOGIN@users.noreply.github.com"
+
+git config --global --list | grep '^user\.'
+EOF
+
+chmod +x setup_git_identity.sh
+./setup_git_identity.sh
 ```
 
 ---
